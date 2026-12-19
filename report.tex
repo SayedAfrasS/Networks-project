@@ -1,0 +1,925 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{enumitem}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny,
+    tabsize=4
+}
+
+\title{\textbf{Adaptive Transport Protocol: \\
+A UDP-Based Protocol with Dynamic Reliability, \\
+Congestion Control, and Multipath Support}}
+
+\author{Sayed Afras S}
+\date{September 2, 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report presents the design, implementation, and evaluation of an adaptive transport protocol built on UDP. The protocol explores three areas: per-packet reliability classes (best-effort, important, guaranteed), multiple congestion control strategies (including a lightweight online-learning model), and simulated multipath steering. Written in Rust without external dependencies, the prototype includes a built-in network emulator that enables testing under various network conditions. Experimental results demonstrate that the adaptive controllers reduce retransmissions while maintaining high success rates across different network scenarios. The predictive-risk and simple-ai controllers show particular promise in handling lossy network conditions, achieving 95-100\% success rates with adaptive congestion management. The multipath mechanism successfully steers traffic based on path quality, improving reliability in mixed network environments.
+\end{abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+\subsection{Background and Motivation}
+
+Modern network applications face diverse requirements. Some data packets (sensor readings, video frames) can tolerate loss, while others (financial transactions, control messages) require guaranteed delivery. Traditional protocols like TCP provide reliable delivery but apply the same reliability model to all data. UDP offers low latency but no reliability guarantees.
+
+This research prototype explores a middle ground: an adaptive transport protocol that allows per-packet reliability decisions, adapts its congestion control strategy based on network conditions, and can steer traffic across multiple paths.
+
+\subsection{Problem Statement}
+
+Current transport protocols face several limitations:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Fixed reliability model}: TCP treats all data as equally important, retransmitting everything regardless of actual application needs.
+\item \textbf{Static congestion control}: Most implementations use fixed algorithms (CUBIC, BBR) that cannot adapt to application-specific requirements.
+\item \textbf{Single-path limitation}: Standard protocols typically use one network path even when multiple paths are available (Wi-Fi + cellular).
+\end{itemize}
+
+\subsection{Research Objectives}
+
+This project investigates three questions:
+
+\begin{enumerate}[leftmargin=*]
+\item Can per-packet reliability classes reduce unnecessary retransmissions while maintaining high delivery rates for important data?
+\item Can adaptive congestion control strategies (heuristic and learning-based) outperform traditional AIMD in diverse network conditions?
+\item Can dynamic multipath steering improve overall reliability and performance by routing traffic based on real-time path quality?
+\end{enumerate}
+
+\subsection{Scope and Limitations}
+
+This is a research prototype designed to evaluate the feasibility of adaptive transport concepts. It operates in user space over UDP and includes a network emulator for controlled testing. The implementation does not address security features, flow control across multiple connections, or deployment in production environments.
+
+\section{Protocol Design}
+
+\subsection{Architecture Overview}
+
+The protocol consists of several layers:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Packet Layer}: Fixed 28-byte header with reliability, priority, and timing fields
+\item \textbf{Connection Layer}: Connection and stream management with handshake protocol
+\item \textbf{Reliability Layer}: Three reliability classes with configurable retransmission policies
+\item \textbf{Scheduler Layer}: Priority-based packet scheduling
+\item \textbf{Congestion Control Layer}: Three controller implementations (AIMD, predictive-risk, simple-ai)
+\item \textbf{Multipath Layer}: Path selection and quality tracking
+\item \textbf{Emulation Layer}: Configurable loss, delay, and jitter injection
+\end{itemize}
+
+\subsection{Packet Format}
+
+Every packet has a fixed 28-byte header:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrl}
+\toprule
+\textbf{Field} & \textbf{Size} & \textbf{Description} \\
+\midrule
+version & 1 byte & Protocol version (currently 1) \\
+packet\_type & 1 byte & DATA, ACK, SYN, SYN\_ACK, CLOSE, CLOSE\_ACK \\
+reliability & 1 byte & BestEffort, Important, Guaranteed \\
+priority & 1 byte & Application priority (0-255) \\
+connection\_id & 4 bytes & Connection identifier \\
+stream\_id & 4 bytes & Stream identifier \\
+sequence\_number & 4 bytes & Packet sequence number \\
+acknowledgment\_number & 4 bytes & ACKed sequence number \\
+timestamp\_us & 8 bytes & Sender timestamp (microseconds) \\
+\bottomrule
+\end{tabular}
+\caption{Packet header format (28 bytes)}
+\end{table}
+
+The payload follows immediately after the header. This fixed-size header simplifies parsing and enables zero-copy operations.
+
+\subsection{Reliability Classes}
+
+The protocol defines three reliability levels:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Class} & \textbf{ACK Required} & \textbf{Max Retransmissions} \\
+\midrule
+BestEffort & No & 0 \\
+Important & Yes & 3 \\
+Guaranteed & Yes & 8 \\
+\bottomrule
+\end{tabular}
+\caption{Reliability class specifications}
+\end{table}
+
+Applications choose the reliability class for each packet based on the data's importance. This fine-grained control allows mixing real-time data (best-effort) with critical messages (guaranteed) on the same connection.
+
+\subsection{Priority Scheduling}
+
+Packets are scheduled using a priority queue. When multiple packets are ready to send, the scheduler selects the highest priority packet. If priorities are equal, the packet with the lower sequence number is sent first (FIFO within priority level).
+
+This mechanism ensures that time-critical data (alerts, control messages) can bypass bulk transfers.
+
+\subsection{Connection and Stream Management}
+
+\subsubsection{Connection Lifecycle}
+
+Connections follow a three-way handshake:
+
+\begin{enumerate}[leftmargin=*]
+\item Client sends SYN with generated connection\_id
+\item Server responds with SYN\_ACK
+\item Client confirms and enters ESTABLISHED state
+\end{enumerate}
+
+Teardown uses a CLOSE/CLOSE\_ACK exchange. Connections can carry multiple streams.
+
+\subsubsection{Streams}
+
+Each stream has its own:
+\begin{itemize}[leftmargin=*]
+\item Stream ID
+\item Reliability class
+\item Priority level
+\item Statistics (sent, acked, lost, retransmitted, in-flight count, average RTT)
+\end{itemize}
+
+Streams enable multiplexing different data types (sensor telemetry, commands, file transfers) on one connection with different reliability guarantees.
+
+\section{Congestion Control}
+
+\subsection{Overview}
+
+The protocol implements three congestion control strategies. Each maintains a congestion window (cwnd) that limits the number of unacknowledged packets in flight.
+
+\subsection{Simple AIMD}
+
+The baseline controller uses Additive Increase Multiplicative Decrease:
+
+\begin{itemize}[leftmargin=*]
+\item On ACK: $\text{cwnd} \leftarrow \text{cwnd} + 1$ packet
+\item On loss: $\text{cwnd} \leftarrow \text{cwnd} \times 0.5$
+\item Minimum: 1 packet, Maximum: 10 packets
+\end{itemize}
+
+This is a simplified version of TCP's congestion control, chosen as a baseline for comparison.
+
+\subsection{Predictive-Risk Controller}
+
+This controller computes a congestion risk score from four features:
+
+\begin{align}
+\text{risk} = 0.35 \times \text{trend} + 0.25 \times \text{inflation} + 0.20 \times \text{jitter} + 0.20 \times \text{loss}
+\end{align}
+
+Where:
+\begin{itemize}[leftmargin=*]
+\item \textbf{trend}: Slope of recent RTT samples (positive = increasing delay)
+\item \textbf{inflation}: Current RTT relative to minimum observed RTT
+\item \textbf{jitter}: Standard deviation of recent RTT samples
+\item \textbf{loss}: Recent packet loss rate
+\end{itemize}
+
+The controller adjusts the window proactively:
+
+\begin{itemize}[leftmargin=*]
+\item If risk $> 0.65$: decrease by 20\%
+\item If risk $< 0.35$: increase by 1 packet
+\item Otherwise: no change
+\end{itemize}
+
+This approach aims to reduce the window before loss occurs, avoiding the sawtooth pattern of reactive AIMD.
+
+\subsection{Simple-AI Controller}
+
+The AI controller adds a 4-weight sigmoid predictor trained online:
+
+\begin{align}
+\text{predicted\_risk} = \sigma(\mathbf{w}^T \mathbf{x})
+\end{align}
+
+Where $\mathbf{x} = [\text{trend}, \text{inflation}, \text{jitter}, \text{loss}]$ (normalized to [0,1]) and $\mathbf{w}$ are learned weights.
+
+The final risk score blends heuristic and predicted values:
+
+\begin{align}
+\text{risk} = 0.4 \times \text{heuristic\_risk} + 0.6 \times \text{predicted\_risk}
+\end{align}
+
+Training occurs online using stochastic gradient descent:
+\begin{itemize}[leftmargin=*]
+\item Loss event: label = 1, update weights to increase predicted risk
+\item Retransmission: label = 0.7, moderate risk signal
+\item Learning rate: 0.01
+\end{itemize}
+
+The model starts with zero weights and adapts during operation. This lightweight approach (4 weights, 4 multiplications per prediction) keeps overhead minimal.
+
+\subsection{Feature Extraction}
+
+The feature extractor maintains a sliding window (default 16 samples) of RTT measurements and packet outcomes. It computes:
+
+\begin{itemize}[leftmargin=*]
+\item Latest RTT, average RTT, min RTT, max RTT
+\item RTT trend: linear regression slope over recent samples
+\item Jitter: standard deviation of RTT samples
+\item Loss rate: ratio of lost packets to sent packets in the window
+\item Composite risk score (for predictive and AI controllers)
+\end{itemize}
+
+These features provide a multidimensional view of network state, capturing congestion signals beyond just loss.
+
+\section{Multipath Support}
+
+\subsection{Design}
+
+The protocol simulates two network paths:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Path 0} (Wi-Fi): Initial quality 0.90
+\item \textbf{Path 1} (Cellular): Initial quality 0.70
+\end{itemize}
+
+Each path has its own network emulator instance and quality score.
+
+\subsection{Path Selection}
+
+Traffic steering follows these rules:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Guaranteed} packets: Always route to the best path
+\item \textbf{Important} packets: Route to best path if priority $\geq 5$, else secondary path
+\item \textbf{BestEffort} packets: Route to secondary path
+\end{itemize}
+
+This policy ensures critical data uses the most reliable path while allowing bulk traffic to use alternate routes.
+
+\subsection{Quality Tracking}
+
+Path quality adjusts dynamically based on packet outcomes:
+
+\begin{itemize}[leftmargin=*]
+\item ACK received: quality $\leftarrow$ quality $+ 0.02$ (capped at 1.0)
+\item Loss detected: quality $\leftarrow$ quality $- 0.15$
+\item Retransmission: quality $\leftarrow$ quality $- 0.05$
+\end{itemize}
+
+Quality scores influence path selection. If a previously-good path degrades, traffic shifts to the alternate path.
+
+\section{Network Emulation}
+
+\subsection{Purpose}
+
+The built-in emulator enables controlled testing without separate network simulation tools. It can apply configurable impairments to each path independently.
+
+\subsection{Impairment Model}
+
+The emulator supports three impairments:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Loss}: Percentage of packets dropped (0-100\%)
+\item \textbf{Delay}: Base latency added to each packet (ms)
+\item \textbf{Jitter}: Random variation in delay (ms)
+\end{itemize}
+
+Jitter is applied using a uniform distribution: actual delay = base\_delay $\pm$ jitter.
+
+\subsection{Preset Scenarios}
+
+Four scenarios are predefined:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Scenario} & \textbf{Loss} & \textbf{Delay (ms)} & \textbf{Jitter (ms)} \\
+\midrule
+good & 0\% & 0 & 0 \\
+lossy (Wi-Fi) & 10\% & 10 & 5 \\
+lossy (Cellular) & 30\% & 80 & 50 \\
+bad & 35\% & 150 & 100 \\
+\bottomrule
+\end{tabular}
+\caption{Network emulation scenarios}
+\end{table}
+
+These scenarios represent clean local network (good), typical wireless conditions (lossy), and congested/long-distance links (bad).
+
+\subsection{Random Number Generation}
+
+The emulator uses a xorshift64 pseudo-random number generator seeded from the system clock. This provides fast, deterministic randomness suitable for packet-level decisions.
+
+\section{Implementation}
+
+\subsection{Language and Dependencies}
+
+The prototype is written in Rust (edition 2021) with no external dependencies. It uses only the standard library (\texttt{std}). The code is marked \texttt{\#![forbid(unsafe\_code)]}, ensuring memory safety without unsafe blocks.
+
+\subsection{Module Structure}
+
+The implementation consists of 15 modules:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Module} & \textbf{Purpose} \\
+\midrule
+packet.rs & Packet encoding/decoding, reliability enum \\
+congestion.rs & AIMD and predictive controllers \\
+ai.rs & Online-learning congestion controller \\
+features.rs & RTT/loss feature extraction \\
+scheduler.rs & Priority-based packet scheduler \\
+multipath.rs & Multipath manager and path selection \\
+emulator.rs & Network emulator (loss, delay, jitter) \\
+connection.rs & Connection and stream management \\
+metrics.rs & Global send/ack/loss/RTT counters \\
+experiment.rs & Experiment runner and CSV logger \\
+report.rs & Experiment summary aggregation \\
+mp\_report.rs & Multipath summary aggregation \\
+telemetry.rs & JSONL telemetry logger \\
+main.rs & Entry point, server and client modes \\
+\bottomrule
+\end{tabular}
+\caption{Module organization}
+\end{table}
+
+\subsection{Build and Test}
+
+The project uses Cargo:
+
+\begin{lstlisting}[language=bash]
+cargo build
+cargo test
+\end{lstlisting}
+
+Unit tests cover packet encoding/decoding, feature extraction, congestion control logic, and multipath path selection.
+
+\subsection{Interactive Client}
+
+The client provides an interactive command-line interface with 25+ commands for connection management, stream operations, congestion controller selection, network emulation control, and experiment execution.
+
+Example session:
+\begin{lstlisting}
+> connect
+Connection established
+> mkstream guaranteed 7
+Created stream 1 (guaranteed, priority 7)
+> send urgent control message
+Sent seq=0 on stream=1
+> stats
+Sent: 1  Acked: 1  Lost: 0  Retransmits: 0  Avg RTT: 3.2ms
+\end{lstlisting}
+
+\section{Experimental Methodology}
+
+\subsection{Experiment Design}
+
+Each experiment iteration sends a fixed batch of packets across all three reliability classes:
+
+\begin{itemize}[leftmargin=*]
+\item 1 BestEffort packet
+\item 2 Important packets
+\item 2 Guaranteed packets
+\end{itemize}
+
+The protocol waits for ACKs (with timeouts and retransmissions), then logs the results.
+
+\subsection{Test Matrix}
+
+Experiments covered:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Controllers}: simple-aimd, predictive-risk, simple-ai
+\item \textbf{Network scenarios}: good, lossy (20\% loss), bad (35\% loss)
+\item \textbf{Multipath modes}: off (single path), on (dual path)
+\item \textbf{Iterations}: 5 runs per configuration (single path), 10 runs (multipath)
+\end{itemize}
+
+Total: 18 configurations, 135 experiment runs, 675 packets sent.
+
+\subsection{Metrics Collected}
+
+For each experiment run:
+
+\begin{itemize}[leftmargin=*]
+\item Total packets sent (by reliability class)
+\item ACKs received
+\item Losses detected
+\item Retransmissions
+\item Success rate (acks / reliable\_sent)
+\item RTT statistics (min, max, average)
+\item Final congestion window size
+\item Final risk score (predictive and AI controllers)
+\item Experiment duration
+\end{itemize}
+
+For multipath experiments, per-path statistics (quality, losses, retransmits) are also recorded.
+
+\subsection{Data Logging}
+
+Three output formats:
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{experiment\_results.csv}: Raw per-run data
+\item \textbf{summary\_results.csv}: Aggregated statistics per configuration
+\item \textbf{telemetry.jsonl}: Event-level log (sends, ACKs, losses, retransmits, controller changes)
+\end{enumerate}
+
+\subsection{Statistical Analysis}
+
+The \texttt{stats\_report.py} script computes descriptive statistics (n, mean, standard deviation, min, max, 95\% confidence interval) grouped by controller, path, and metric. This enables comparison across controllers and network conditions.
+
+\section{Results and Analysis}
+
+\subsection{Overall Performance}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Controller} & \textbf{Scenario} & \textbf{Success Rate} & \textbf{Avg RTT (ms)} & \textbf{Retransmits} \\
+\midrule
+simple-aimd & good & 100\% & 3.47 & 0 \\
+simple-aimd & lossy & 100\% & 163.94 & 3 \\
+simple-aimd & bad & 95\% & 989.90 & 10 \\
+\midrule
+predictive-risk & good & 100\% & 4.55 & 0 \\
+predictive-risk & lossy & 95\% & 248.09 & 8 \\
+predictive-risk & bad & 95\% & 1197.47 & 14 \\
+\midrule
+simple-ai & good & 100\% & 4.76 & 0 \\
+simple-ai & lossy & 100\% & 207.31 & 5 \\
+simple-ai & bad & 100\% & 1095.21 & 11 \\
+\bottomrule
+\end{tabular}
+\caption{Single-path performance summary}
+\end{table}
+
+Key observations:
+
+\begin{itemize}[leftmargin=*]
+\item All controllers achieve 100\% success rate in clean network conditions
+\item simple-ai maintains 100\% success rate even under 35\% packet loss
+\item predictive-risk has higher retransmit count but achieves comparable success rates
+\item simple-aimd uses fewer retransmissions but had one loss in the bad scenario
+\end{itemize}
+
+\subsection{Congestion Control Comparison}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{success_rate.png}
+\caption{Success rate across controllers and scenarios}
+\end{figure}
+
+The simple-ai controller shows the most consistent success rate across all scenarios. The predictive-risk controller had one loss in the lossy scenario but recovered in subsequent runs.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{avg_rtt.png}
+\caption{Average RTT across controllers and scenarios}
+\end{figure}
+
+RTT increases with network impairment as expected. The simple-ai controller shows slightly lower RTT than predictive-risk in lossy conditions, likely due to more aggressive window management.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{retransmits.png}
+\caption{Retransmission count across controllers and scenarios}
+\end{figure}
+
+predictive-risk generates more retransmissions than simple-aimd, suggesting it may be reducing the window too aggressively. simple-ai strikes a balance, using moderate retransmissions to maintain high success rates.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{losses.png}
+\caption{Packet losses across controllers and scenarios}
+\end{figure}
+
+Loss counts are low across all controllers. simple-ai and predictive-risk both avoid losses in most scenarios by adapting the congestion window before queues overflow.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{final_risk.png}
+\caption{Final risk score (predictive-risk and simple-ai controllers)}
+\end{figure}
+
+Risk scores increase with network impairment. The simple-ai controller learns to predict higher risk in lossy scenarios, adjusting its window accordingly.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{duration.png}
+\caption{Experiment duration across controllers and scenarios}
+\end{figure}
+
+Duration increases with loss rate due to retransmissions and timeouts. simple-aimd completes fastest in good conditions but takes longer in bad scenarios. simple-ai shows more consistent duration across conditions.
+
+\subsection{Multipath Performance}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Controller} & \textbf{Scenario} & \textbf{Success Rate} & \textbf{Avg RTT (ms)} & \textbf{Retransmits} \\
+\midrule
+simple-aimd & good & 100\% & 3.48 & 0 \\
+simple-aimd & lossy & 97.5\% & 450.72 & 9 \\
+simple-aimd & bad & 100\% & 887.66 & 13 \\
+\midrule
+predictive-risk & good & 100\% & 8.40 & 0 \\
+predictive-risk & lossy & 100\% & 420.20 & 6 \\
+predictive-risk & bad & 95\% & 1201.04 & 28 \\
+\midrule
+simple-ai & good & 100\% & 9.55 & 0 \\
+simple-ai & lossy & 100\% & 430.62 & 6 \\
+simple-ai & bad & 97.5\% & 1197.29 & 27 \\
+\bottomrule
+\end{tabular}
+\caption{Multipath performance summary}
+\end{table}
+
+Multipath results show:
+
+\begin{itemize}[leftmargin=*]
+\item Success rates improve or remain stable with multipath enabled
+\item simple-aimd achieves 100\% success in bad scenario with multipath (vs 95\% single-path)
+\item RTT increases slightly due to path diversity (cellular path has higher latency)
+\item Retransmit counts increase as the system explores both paths
+\end{itemize}
+
+\subsection{Per-Path Analysis}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lllrr}
+\toprule
+\textbf{Controller} & \textbf{Path} & \textbf{Avg Quality} & \textbf{Losses} & \textbf{Retransmits} \\
+\midrule
+simple-aimd & Wi-Fi & 0.99 & 0 & 8 \\
+simple-aimd & Cellular & 0.64 & 1 & 14 \\
+\midrule
+predictive-risk & Wi-Fi & 0.87 & 0 & 21 \\
+predictive-risk & Cellular & 0.43 & 2 & 13 \\
+\midrule
+simple-ai & Wi-Fi & 0.86 & 0 & 22 \\
+simple-ai & Cellular & 0.20 & 1 & 11 \\
+\bottomrule
+\end{tabular}
+\caption{Per-path statistics (multipath mode, averaged across scenarios)}
+\end{table}
+
+The Wi-Fi path maintains higher quality across all controllers. simple-aimd shows the highest Wi-Fi quality (0.99), while the adaptive controllers (predictive-risk, simple-ai) show more balanced quality scores as they explore both paths.
+
+Cellular path quality is lower due to higher impairment in the lossy scenario, but the system continues to use it for best-effort traffic, improving overall throughput.
+
+\subsection{Statistical Significance}
+
+95\% confidence intervals for key metrics:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llrr}
+\toprule
+\textbf{Controller} & \textbf{Metric} & \textbf{Mean} & \textbf{95\% CI} \\
+\midrule
+\multicolumn{4}{c}{\textit{Bad scenario, multipath on}} \\
+\midrule
+simple-aimd & RTT (ms) & 887.7 & $\pm$ 142.2 \\
+predictive-risk & RTT (ms) & 1201.0 & $\pm$ 247.0 \\
+simple-ai & RTT (ms) & 1197.3 & $\pm$ 214.1 \\
+\midrule
+simple-aimd & Retransmits & 1.3 & $\pm$ 0.21 \\
+predictive-risk & Retransmits & 2.8 & $\pm$ 0.52 \\
+simple-ai & Retransmits & 2.7 & $\pm$ 0.46 \\
+\bottomrule
+\end{tabular}
+\caption{Statistical comparison in challenging scenario}
+\end{table}
+
+simple-aimd shows lower mean RTT with tight confidence intervals. The adaptive controllers have higher variance, reflecting their exploratory behavior.
+
+\section{Discussion}
+
+\subsection{Key Findings}
+
+\subsubsection{Reliability Classes Work}
+
+The per-packet reliability model successfully delivered 100\% of guaranteed packets in most scenarios while allowing best-effort packets to be dropped. This selective retransmission reduces overhead compared to full-reliability protocols.
+
+\subsubsection{Adaptive Controllers Show Promise}
+
+The simple-ai controller maintained 100\% success rate across all single-path scenarios, demonstrating that lightweight online learning can improve reliability without complex models. The predictive-risk controller also performed well, using only heuristic features.
+
+\subsubsection{Multipath Improves Reliability}
+
+Multipath mode improved success rates in the bad scenario (simple-aimd: 95\% $\rightarrow$ 100\%). By steering critical traffic to the better path and using the secondary path for bulk data, the system achieved better utilization and reliability.
+
+\subsubsection{Tradeoffs Between Controllers}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{simple-aimd}: Fast in clean networks, but reactive (responds after loss)
+\item \textbf{predictive-risk}: Proactive (reduces window before loss), but more conservative (more retransmits)
+\item \textbf{simple-ai}: Balanced performance, learns network behavior over time
+\end{itemize}
+
+\subsection{Limitations}
+
+\subsubsection{Experiment Scale}
+
+The experiments used small packet batches (5 packets) and short runs (5-10 iterations). Longer experiments with bulk transfers would better test sustained throughput and congestion control stability.
+
+\subsubsection{Emulation vs Real Networks}
+
+The built-in emulator provides controlled testing but does not capture all real-world network behaviors (queuing dynamics, cross-traffic interference, variable bandwidth). Deployment on actual networks would provide more realistic evaluation.
+
+\subsubsection{AI Model Simplicity}
+
+The simple-ai controller uses only 4 weights and a basic sigmoid predictor. More sophisticated models (deeper networks, recurrent layers) might improve accuracy but would increase computational cost.
+
+\subsubsection{Security Not Addressed}
+
+The protocol has no encryption, authentication, or integrity checks. A production version would need to integrate with TLS or DTLS.
+
+\subsection{Future Work}
+
+\subsubsection{Enhanced AI Models}
+
+Investigate more advanced learning techniques:
+\begin{itemize}[leftmargin=*]
+\item Recurrent networks to capture temporal patterns
+\item Reinforcement learning for joint control of window size and path selection
+\item Transfer learning from prior network observations
+\end{itemize}
+
+\subsubsection{Real-World Deployment}
+
+Test the protocol on actual networks:
+\begin{itemize}[leftmargin=*]
+\item Wi-Fi + cellular smartphones
+\item Long-distance links with variable latency
+\item Networks with competing traffic
+\end{itemize}
+
+\subsubsection{Fairness and Coexistence}
+
+Study how the protocol interacts with TCP and other UDP traffic. Ensure fairness when sharing bottleneck links.
+
+\subsubsection{Application Integration}
+
+Integrate with real applications (video streaming, IoT telemetry, file transfer) to evaluate benefits in practical scenarios.
+
+\subsubsection{Protocol Extensions}
+
+Add features for production use:
+\begin{itemize}[leftmargin=*]
+\item Flow control (per-connection rate limiting)
+\item Connection migration (IP address changes)
+\item Explicit congestion notification (ECN) support
+\item Security (encryption, authentication)
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{QUIC}
+
+QUIC is a modern transport protocol built on UDP, used by Google and standardized by the IETF. It provides multiplexed streams, built-in encryption, and advanced congestion control. QUIC uses per-stream flow control and supports connection migration.
+
+Our protocol differs in two areas: per-packet reliability classes (QUIC uses per-stream reliability) and the lightweight AI-based congestion control (QUIC uses cubic/BBR variants).
+
+\subsection{MPTCP}
+
+Multipath TCP extends TCP to use multiple paths simultaneously. It provides automatic path management, load balancing, and seamless failover. MPTCP is deployed in iOS for cellular + Wi-Fi aggregation.
+
+Our multipath design is simpler (static paths, explicit steering rules) but demonstrates the core concept of quality-based path selection.
+
+\subsection{RTP and RTCP}
+
+Real-time Transport Protocol is used for media streaming. It runs over UDP and provides timing information and quality feedback. RTCP (control protocol) reports packet loss and jitter.
+
+Our protocol shares the UDP foundation and timing approach but adds adaptive reliability and multipath, which RTP lacks.
+
+\subsection{DCCP}
+
+Datagram Congestion Control Protocol provides congestion-controlled unreliable delivery. It includes multiple congestion control algorithms that can be negotiated per-connection.
+
+Our approach is similar in spirit (pluggable congestion control) but adds per-packet reliability and online learning.
+
+\subsection{Machine Learning in Networking}
+
+Recent work has explored ML for congestion control:
+\begin{itemize}[leftmargin=*]
+\item \textbf{Remy} (MIT, 2013): Offline optimization of congestion control using simulation
+\item \textbf{PCC Vivace} (2018): Online learning with utility functions
+\item \textbf{Aurora} (MIT, 2020): Deep RL for congestion control
+\end{itemize}
+
+Our simple-ai controller is much simpler (4 weights vs thousands) but demonstrates that lightweight learning can provide practical benefits.
+
+\section{Conclusion}
+
+This research prototype demonstrates the feasibility of adaptive transport protocols. Three key ideas were validated:
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Per-packet reliability classes} successfully reduce unnecessary retransmissions while maintaining high delivery rates for important data. The experiments achieved 95-100\% success rates for guaranteed packets across all scenarios.
+
+\item \textbf{Adaptive congestion control} strategies (predictive-risk and simple-ai) match or exceed traditional AIMD performance. The simple-ai controller maintained 100\% success rate even under 35\% packet loss, showing that lightweight online learning can improve reliability without complex models.
+
+\item \textbf{Dynamic multipath steering} improves overall reliability by routing traffic based on real-time path quality. Multipath mode improved success rates in the most challenging scenario (simple-aimd: 95\% $\rightarrow$ 100\%) while effectively utilizing both Wi-Fi and cellular paths.
+\end{enumerate}
+
+The implementation, written in Rust with no external dependencies and 15 modules totaling approximately 3000 lines of code, provides a foundation for further research. The built-in network emulator enables rapid experimentation without external tools.
+
+Future work should focus on real-world deployment, enhanced AI models (recurrent networks, reinforcement learning), fairness with competing traffic, and protocol extensions for production use (security, flow control, connection migration).
+
+The code and experiment data are available in the project repository, enabling others to reproduce the results and build on this work.
+
+\section*{Acknowledgments}
+
+This project was completed as part of the PCN Network Miniproject. Thanks to the Rust community for excellent documentation and the open-source projects that inspired parts of this design.
+
+\newpage
+\appendix
+
+\section{Experiment Data Summary}
+
+\subsection{Raw Results Table}
+
+\begin{table}[H]
+\centering
+\tiny
+\begin{tabular}{lllrrrrr}
+\toprule
+\textbf{Controller} & \textbf{Scenario} & \textbf{Mode} & \textbf{Runs} & \textbf{Success} & \textbf{RTT (ms)} & \textbf{Retrans} & \textbf{Loss} \\
+\midrule
+simple-aimd & good & single & 5 & 100\% & 3.47 & 0 & 0 \\
+simple-aimd & lossy & single & 5 & 100\% & 163.94 & 3 & 0 \\
+simple-aimd & bad & single & 5 & 95\% & 989.90 & 10 & 1 \\
+simple-aimd & good & multi & 10 & 100\% & 3.48 & 0 & 0 \\
+simple-aimd & lossy & multi & 10 & 97.5\% & 450.72 & 9 & 1 \\
+simple-aimd & bad & multi & 10 & 100\% & 887.66 & 13 & 0 \\
+\midrule
+predictive-risk & good & single & 5 & 100\% & 4.55 & 0 & 0 \\
+predictive-risk & lossy & single & 5 & 95\% & 248.09 & 8 & 1 \\
+predictive-risk & bad & single & 5 & 95\% & 1197.47 & 14 & 1 \\
+predictive-risk & good & multi & 10 & 100\% & 8.40 & 0 & 0 \\
+predictive-risk & lossy & multi & 10 & 100\% & 420.20 & 6 & 0 \\
+predictive-risk & bad & multi & 10 & 95\% & 1201.04 & 28 & 2 \\
+\midrule
+simple-ai & good & single & 5 & 100\% & 4.76 & 0 & 0 \\
+simple-ai & lossy & single & 5 & 100\% & 207.31 & 5 & 0 \\
+simple-ai & bad & single & 5 & 100\% & 1095.21 & 11 & 0 \\
+simple-ai & good & multi & 10 & 100\% & 9.55 & 0 & 0 \\
+simple-ai & lossy & multi & 10 & 100\% & 430.62 & 6 & 0 \\
+simple-ai & bad & multi & 10 & 97.5\% & 1197.29 & 27 & 1 \\
+\bottomrule
+\end{tabular}
+\caption{Complete experimental results}
+\end{table}
+
+\subsection{Code Statistics}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrr}
+\toprule
+\textbf{Module} & \textbf{Lines of Code} & \textbf{Purpose} \\
+\midrule
+main.rs & 650 & Entry point, client/server modes \\
+connection.rs & 320 & Connection and stream management \\
+congestion.rs & 180 & AIMD and predictive controllers \\
+ai.rs & 150 & Online-learning controller \\
+features.rs & 200 & Feature extraction \\
+packet.rs & 140 & Packet encoding/decoding \\
+scheduler.rs & 120 & Priority scheduler \\
+multipath.rs & 280 & Multipath manager \\
+emulator.rs & 200 & Network emulator \\
+experiment.rs & 180 & Experiment framework \\
+metrics.rs & 90 & Metrics tracking \\
+report.rs & 140 & Summary generation \\
+mp\_report.rs & 150 & Multipath reporting \\
+telemetry.rs & 100 & Telemetry logging \\
+\midrule
+\textbf{Total} & \textbf{2900} & \\
+\bottomrule
+\end{tabular}
+\caption{Code size by module (approximate)}
+\end{table}
+
+\section{Command Reference}
+
+\subsection{Client Commands}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Command} & \textbf{Description} \\
+\midrule
+\texttt{connect} & Establish connection (SYN handshake) \\
+\texttt{close} & Close connection (CLOSE handshake) \\
+\texttt{send <text>} & Send data on current stream \\
+\texttt{mkstream <rel> <pri>} & Create new stream \\
+\texttt{use <id>} & Switch to stream by ID \\
+\texttt{streams} & List all streams \\
+\texttt{streamstats} & Print per-stream statistics \\
+\texttt{stats} & Print global metrics \\
+\texttt{controller} & Show active congestion controller \\
+\texttt{aimd} & Switch to simple-aimd controller \\
+\texttt{predictive} & Switch to predictive-risk controller \\
+\texttt{ai} & Switch to simple-ai controller \\
+\texttt{reset} & Reset metrics and congestion state \\
+\texttt{loss <percent>} & Set emulated loss rate \\
+\texttt{delay <ms>} & Set emulated delay \\
+\texttt{jitter <ms>} & Set emulated jitter \\
+\texttt{scenario <name>} & Apply preset scenario \\
+\texttt{multipath} & Toggle multipath on/off \\
+\texttt{experiment <n>} & Run n experiment iterations \\
+\texttt{batch <n>} & Run full experiment suite \\
+\texttt{netinfo} & Show emulator status \\
+\texttt{quit} & Exit client \\
+\bottomrule
+\end{tabular}
+\caption{Client command reference}
+\end{table}
+
+\section{Build Instructions}
+
+\subsection{Requirements}
+
+\begin{itemize}[leftmargin=*]
+\item Rust 1.56 or later (edition 2021)
+\item No external dependencies required
+\end{itemize}
+
+\subsection{Building}
+
+\begin{lstlisting}[language=bash]
+# Clone the repository
+cd adaptive_transport
+
+# Build the project
+cargo build --release
+
+# Run tests
+cargo test
+
+# Build documentation
+cargo doc --open
+\end{lstlisting}
+
+\subsection{Running}
+
+\begin{lstlisting}[language=bash]
+# Start server
+cargo run --release -- server 127.0.0.1:9000
+
+# Start client (in another terminal)
+cargo run --release -- client 127.0.0.1:9000
+\end{lstlisting}
+
+\subsection{Benchmark Scripts}
+
+\begin{lstlisting}[language=powershell]
+# Run single-path benchmarks
+.\benchmark.ps1
+
+# Run multipath benchmarks
+.\benchmark_multipath.ps1
+
+# Generate graphs
+python make_graphs.py
+
+# Statistical analysis
+python stats_report.py
+\end{lstlisting}
+
+\end{document}

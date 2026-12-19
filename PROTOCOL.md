@@ -105,4 +105,3 @@ The prototype can generate:
 - multipath_summary.csv
 - PROTOCOL.md
 - STATE_MACHINE.md
-

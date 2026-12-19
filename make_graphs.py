@@ -1,166 +1,166 @@
 import csv
+import sys
+from collections import defaultdict
 from pathlib import Path
 
-SUMMARY_FILE = Path("summary_results.csv")
-GRAPH_DATA_FILE = Path("graph_data.csv")
+CANDIDATES = [
+    "experiment_results.csv",
+    "experiment_results_client.csv",
+    "experiment_results_server.csv",
+]
 
 
-def network_label(emulator):
-    multipath = "multipath=on" in emulator
+def scenario_label(emulator):
+    prefix = "multipath" if "multipath=on" in emulator else "single"
 
     if "loss=0.0%" in emulator:
-        scenario = "good"
-    elif "loss=20.0%" in emulator:
-        scenario = "lossy"
-    elif "loss=35.0%" in emulator:
-        scenario = "bad"
-    else:
-        scenario = "unknown"
+        return prefix + " good"
+    if "loss=20.0%" in emulator:
+        return prefix + " lossy"
+    if "loss=35.0%" in emulator:
+        return prefix + " bad"
 
-    if multipath:
-        return f"multipath {scenario}"
-    else:
-        return f"single {scenario}"
+    return prefix + " unknown"
 
 
-def load_rows():
-    if not SUMMARY_FILE.exists():
-        print("summary_results.csv not found.")
-        print("Run benchmark.ps1 or benchmark_multipath.ps1 first.")
-        return []
-
+def parse_rows(path):
     rows = []
 
-    with SUMMARY_FILE.open(newline="", encoding="utf-8") as file:
-        reader = csv.DictReader(file)
-
-        for row in reader:
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        for row in csv.DictReader(file):
             try:
-                label = f"{row['controller']} / {network_label(row['emulator'])}"
+                reliable = int(row["sent_important"]) + int(row["sent_guaranteed"])
+                acks = int(row["acks"])
+
+                success = (acks / reliable * 100.0) if reliable > 0 else 0.0
 
                 rows.append(
                     {
-                        "label": label,
-                        "success_percent": float(row["success_rate"]) * 100.0,
-                        "avg_rtt_ms": float(row["weighted_avg_rtt_us"]) / 1000.0,
-                        "retransmits": int(row["retransmits"]),
-                        "losses": int(row["losses"]),
-                        "avg_final_cwnd_bytes": int(row["avg_final_cwnd_bytes"]),
-                        "avg_final_risk": float(row["avg_final_risk"]),
-                        "avg_duration_ms": int(row["avg_duration_ms"]),
+                        "group": row["controller"] + " / " + scenario_label(row["emulator"]),
+                        "success_percent": success,
+                        "rtt_ms": float(row["rtt_avg_us"]) / 1000.0,
+                        "retransmits": float(row["retransmits"]),
+                        "losses": float(row["losses"]),
+                        "duration_ms": float(row["duration_ms"]),
+                        "cwnd": float(row["final_cwnd_bytes"]),
+                        "risk": float(row["final_risk"]),
                     }
                 )
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, TypeError):
                 continue
 
     return rows
 
 
-def write_graph_data(rows):
+def choose_input():
+    if len(sys.argv) > 1:
+        path = Path(sys.argv[1])
+
+        if not path.exists():
+            print("File not found:", path)
+            sys.exit(1)
+
+        return path
+
+    for name in CANDIDATES:
+        path = Path(name)
+
+        if path.exists() and parse_rows(path):
+            return path
+
+    return None
+
+
+def mean(values):
+    return sum(values) / len(values) if values else 0.0
+
+
+def main():
+    path = choose_input()
+
+    if path is None:
+        print("No experiment CSV with usable rows found.")
+        print("Looked for:", ", ".join(CANDIDATES))
+        sys.exit(1)
+
+    print("Reading", path, "...")
+
+    rows = parse_rows(path)
+
+    agg = defaultdict(lambda: defaultdict(list))
+
+    for row in rows:
+        for metric, value in row.items():
+            if metric == "group":
+                continue
+            agg[row["group"]][metric].append(value)
+
+    out = []
+
+    for group in sorted(agg):
+        out.append(
+            {
+                "label": group,
+                "success_percent": round(mean(agg[group]["success_percent"]), 3),
+                "avg_rtt_ms": round(mean(agg[group]["rtt_ms"]), 3),
+                "retransmits": round(sum(agg[group]["retransmits"]), 0),
+                "losses": round(sum(agg[group]["losses"]), 0),
+                "avg_duration_ms": round(mean(agg[group]["duration_ms"]), 3),
+                "avg_cwnd": round(mean(agg[group]["cwnd"]), 3),
+                "avg_risk": round(mean(agg[group]["risk"]), 3),
+            }
+        )
+
     fieldnames = [
         "label",
         "success_percent",
         "avg_rtt_ms",
         "retransmits",
         "losses",
-        "avg_final_cwnd_bytes",
-        "avg_final_risk",
         "avg_duration_ms",
+        "avg_cwnd",
+        "avg_risk",
     ]
 
-    with GRAPH_DATA_FILE.open("w", newline="", encoding="utf-8") as file:
+    with Path("graph_data.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fieldnames)
-
         writer.writeheader()
+        writer.writerows(out)
 
-        for row in rows:
-            writer.writerow(row)
+    print("Wrote graph_data.csv")
 
-
-def make_graphs(rows):
     try:
         import matplotlib.pyplot as plt
     except ImportError:
         print()
-        print("matplotlib is not installed.")
-        print("graph_data.csv was still created.")
-        print()
-        print("Install matplotlib with:")
-        print("  python -m pip install matplotlib")
+        print("matplotlib is not installed, so PNG graphs were skipped.")
+        print("Install with:  python -m pip install matplotlib")
         return
 
-    labels = [row["label"] for row in rows]
+    labels = [r["label"] for r in out]
 
     charts = [
-        (
-            "success_rate.png",
-            "Success Rate",
-            "Success Percent",
-            "success_percent",
-        ),
-        (
-            "avg_rtt.png",
-            "Average RTT",
-            "RTT ms",
-            "avg_rtt_ms",
-        ),
-        (
-            "retransmits.png",
-            "Retransmissions",
-            "Retransmit Count",
-            "retransmits",
-        ),
-        (
-            "losses.png",
-            "Losses",
-            "Loss Count",
-            "losses",
-        ),
-        (
-            "final_risk.png",
-            "Average Final Risk",
-            "Risk",
-            "avg_final_risk",
-        ),
-        (
-            "duration.png",
-            "Average Experiment Duration",
-            "Duration ms",
-            "avg_duration_ms",
-        ),
+        ("success_rate.png", "Success Rate", "Success Percent", "success_percent"),
+        ("avg_rtt.png", "Average RTT", "RTT ms", "avg_rtt_ms"),
+        ("retransmits.png", "Retransmissions", "Retransmit Count", "retransmits"),
+        ("losses.png", "Losses", "Loss Count", "losses"),
+        ("duration.png", "Average Duration", "Duration ms", "avg_duration_ms"),
+        ("final_risk.png", "Average Final Risk", "Risk", "avg_risk"),
     ]
 
     for filename, title, ylabel, key in charts:
-        values = [row[key] for row in rows]
+        values = [r[key] for r in out]
 
         plt.figure(figsize=(13, 5))
-
         plt.bar(labels, values)
-
         plt.title(title)
         plt.ylabel(ylabel)
-
         plt.xticks(rotation=45, ha="right")
-
         plt.tight_layout()
-
         plt.savefig(filename, dpi=200)
         plt.close()
 
-        print(f"Wrote {filename}")
-
-
-def main():
-    rows = load_rows()
-
-    if not rows:
-        return
-
-    write_graph_data(rows)
-
-    print(f"Wrote {GRAPH_DATA_FILE}")
-
-    make_graphs(rows)
+        print("Wrote", filename)
 
 
 if __name__ == "__main__":
