@@ -369,7 +369,13 @@ fn run_server(bind_address: &str, stun_server: Option<&str>, punch_peer: Option<
         println!("Discovering public address via STUN ({})...", stun_host);
         match stun_discover(&socket, stun_host, Duration::from_secs(3)) {
             Ok(public_addr) => println!("[STUN] Public endpoint: {}", public_addr),
-            Err(e) => eprintln!("[STUN] Lookup failed: {}", e),
+            Err(e) => {
+                eprintln!("[STUN] Lookup failed: {}", e);
+                eprintln!(
+                    "[TIP] Some networks/ISPs drop specific UDP ports (e.g. {}). Try another port like 9001 or 5000.",
+                    local_addr.port()
+                );
+            }
         }
     }
 
@@ -386,7 +392,15 @@ fn run_server(bind_address: &str, stun_server: Option<&str>, punch_peer: Option<
             })?;
         println!("[NAT] Sending UDP hole-punch probes to {}...", peer_addr);
         send_hole_punch(&socket, peer_addr, 0, 5)?;
-        println!("[NAT] Hole-punch probes sent.");
+        println!("[NAT] Hole-punch probes sent (keeping pinhole open every 5s).");
+        if let Ok(keep_sock) = socket.try_clone() {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                if send_keepalive(&keep_sock, peer_addr, 0).is_err() {
+                    break;
+                }
+            });
+        }
     }
 
     println!("[TIP] For different networks: forward UDP port {} on your router and allow inbound UDP {} in your firewall, or use --stun / --punch / VPN (Tailscale, ZeroTier).", local_addr.port(), local_addr.port());
@@ -493,7 +507,10 @@ fn run_client(server_address: &str) -> io::Result<()> {
                 println!("Discovering public endpoint via STUN ({})...", stun_host);
                 match stun_discover(&socket, stun_host, Duration::from_secs(3)) {
                     Ok(public_addr) => println!("[STUN] Public endpoint: {}", public_addr),
-                    Err(e) => eprintln!("[STUN] Lookup failed: {}", e),
+                    Err(e) => {
+                        eprintln!("[STUN] Lookup failed: {}", e);
+                        eprintln!("[TIP] Check outbound UDP access or try a different STUN server (e.g. stun stun.cloudflare.com:3478).");
+                    }
                 }
                 continue;
             }
