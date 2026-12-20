@@ -10,6 +10,7 @@ pub const TYPE_SYN_ACK: u8 = 3;
 
 pub const TYPE_CLOSE: u8 = 4;
 pub const TYPE_CLOSE_ACK: u8 = 5;
+pub const TYPE_KEEPALIVE: u8 = 6;
 
 pub const HEADER_LEN: usize = 28;
 

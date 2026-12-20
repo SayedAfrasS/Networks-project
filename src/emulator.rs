@@ -1,5 +1,5 @@
 use std::io;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -182,15 +182,14 @@ impl NetworkEmulator {
         self.rng.next_u64() % (self.jitter_ms + 1)
     }
 
-    pub fn send_packet(
-        &mut self,
-        socket: &UdpSocket,
-        data: &[u8],
-    ) -> io::Result<SendOutcome> {
+    fn send_with<F>(&mut self, send_fn: F) -> io::Result<SendOutcome>
+    where
+        F: FnOnce() -> io::Result<usize>,
+    {
         self.packet_counter = self.packet_counter.saturating_add(1);
 
         if !self.is_active() {
-            socket.send(data)?;
+            send_fn()?;
             return Ok(SendOutcome::Sent);
         }
 
@@ -206,9 +205,26 @@ impl NetworkEmulator {
             thread::sleep(Duration::from_millis(delay));
         }
 
-        socket.send(data)?;
+        send_fn()?;
 
         Ok(SendOutcome::Sent)
+    }
+
+    pub fn send_packet(
+        &mut self,
+        socket: &UdpSocket,
+        data: &[u8],
+    ) -> io::Result<SendOutcome> {
+        self.send_with(|| socket.send(data))
+    }
+
+    pub fn send_packet_to(
+        &mut self,
+        socket: &UdpSocket,
+        data: &[u8],
+        destination: SocketAddr,
+    ) -> io::Result<SendOutcome> {
+        self.send_with(|| socket.send_to(data, destination))
     }
 }
 

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::io;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use crate::emulator::{NetworkEmulator, SendOutcome};
@@ -273,6 +273,30 @@ impl MultipathManager {
             Some(index) => self.paths[index].emulator.send_packet(socket, data),
             None => {
                 socket.send(data)?;
+                Ok(SendOutcome::Sent)
+            }
+        }
+    }
+
+    pub fn send_packet_to(
+        &mut self,
+        path_id: u8,
+        socket: &UdpSocket,
+        data: &[u8],
+        destination: SocketAddr,
+    ) -> io::Result<SendOutcome> {
+        let index = self
+            .paths
+            .iter()
+            .position(|p| p.id == path_id && p.enabled)
+            .or_else(|| self.paths.iter().position(|p| p.enabled));
+
+        match index {
+            Some(index) => self.paths[index]
+                .emulator
+                .send_packet_to(socket, data, destination),
+            None => {
+                socket.send_to(data, destination)?;
                 Ok(SendOutcome::Sent)
             }
         }
